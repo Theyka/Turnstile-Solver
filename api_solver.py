@@ -10,6 +10,7 @@ import argparse
 from quart import Quart, request, jsonify
 from camoufox.async_api import AsyncCamoufox
 from patchright.async_api import async_playwright
+from urllib.parse import urlparse
 
 
 COLORS = {
@@ -121,6 +122,7 @@ class TurnstileAPIServer:
         self.app.before_serving(self._startup)
         self.app.route('/turnstile', methods=['GET'])(self.process_turnstile)
         self.app.route('/result', methods=['GET'])(self.get_result)
+        self.app.route('/fetch', methods=['POST'])(self.fetch_page)
         self.app.route('/')(self.index)
 
     async def _startup(self) -> None:
@@ -276,6 +278,96 @@ class TurnstileAPIServer:
                 "status": "error",
                 "error": str(e)
             }), 500
+
+    async def fetch_page(self):
+    """Fetch the authorized exchange-rate page using the browser."""
+
+    data = await request.get_json(silent=True) or {}
+    url = data.get("url")
+
+    allowed_url = (
+        "https://qamaralfajr.com/System/production/exchange_rates.php"
+    )
+
+    if url != allowed_url:
+        return jsonify({
+            "status": "error",
+            "error": "URL not allowed"
+        }), 403
+
+    index, browser = await self.browser_pool.get()
+    context = None
+
+    try:
+        context = await browser.new_context()
+        page = await context.new_page()
+
+        logger.info(f"Browser {index}: Loading exchange-rate page")
+
+        response = await page.goto(
+            url,
+            wait_until="domcontentloaded",
+            timeout=25000
+        )
+
+        await page.wait_for_timeout(1500)
+
+        status_code = response.status if response else 0
+        headers = await response.all_headers() if response else {}
+
+        html = await page.content()
+        title = await page.title()
+
+        # Detect Cloudflare Managed Challenge.
+        challenge = (
+            headers.get("cf-mitigated") == "challenge"
+            or "just a moment" in title.lower()
+            or "_cf_chl_opt" in html
+        )
+
+        if challenge:
+            logger.warning(
+                f"Browser {index}: Cloudflare challenge detected"
+            )
+
+            return jsonify({
+                "status": "blocked",
+                "error": "Cloudflare Managed Challenge detected",
+                "http_status": status_code,
+                "title": title
+            }), 403
+
+        if status_code >= 400:
+            return jsonify({
+                "status": "error",
+                "http_status": status_code,
+                "error": "Website returned an HTTP error"
+            }), 502
+
+        logger.success(
+            f"Browser {index}: Page loaded ({len(html)} characters)"
+        )
+
+        return jsonify({
+            "status": "success",
+            "http_status": status_code,
+            "title": title,
+            "html": html
+        })
+
+    except Exception as e:
+        logger.error(f"Browser {index}: Fetch failed: {str(e)}")
+
+        return jsonify({
+            "status": "error",
+            "error": str(e)
+        }), 500
+
+    finally:
+        if context:
+            await context.close()
+
+        await self.browser_pool.put((index, browser))
 
     async def get_result(self):
         """Return solved data"""
